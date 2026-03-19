@@ -58,6 +58,8 @@ from .tuners import (
     C3AModel,
     CartridgeConfig,
     CartridgeEncoder,
+    CLAREConfig,
+    CLAREModel,
     CPTConfig,
     CPTEmbedding,
     DeloraConfig,

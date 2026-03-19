@@ -17,6 +17,7 @@ from .adaption_prompt import AdaptionPromptConfig, AdaptionPromptModel
 from .boft import BOFTConfig, BOFTModel
 from .c3a import C3AConfig, C3AModel
 from .cartridge import CartridgeConfig, CartridgeEncoder
+from .clare import CLAREConfig, CLAREModel
 from .cpt import CPTConfig, CPTEmbedding
 from .delora import DeloraConfig, DeloraModel
 from .fourierft import FourierFTConfig, FourierFTModel
@@ -76,6 +77,8 @@ __all__ = [
     "BdLoraConfig",
     "C3AConfig",
     "C3AModel",
+    "CLAREConfig",
+    "CLAREModel",
     "CPTConfig",
     "CPTEmbedding",
     "CartridgeConfig",

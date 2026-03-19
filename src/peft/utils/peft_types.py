@@ -56,6 +56,7 @@ class PeftType(str, enum.Enum):
     CARTRIDGE = "CARTRIDGE"
     PSOFT = "PSOFT"
     PEANUT = "PEANUT"
+    CLARE = "CLARE"
 
 
 class TaskType(str, enum.Enum):
