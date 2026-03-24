@@ -340,6 +340,16 @@ def get_peft_model_state_dict(
 
     # REMOVE ADAPTER NAME
     # Ensure not to replace in the middle of the key because a module happens to have the same name as the adapter.
+
+    if config.peft_type == PeftType.CLARE:
+        # CLARE uses nn.ModuleDict({adapter_name: nn.ModuleList([...])}) for both
+        # clare_func_adapters and clare_discriminators.  The adapter name sits inside
+        # the module hierarchy (e.g. ...clare_discriminators.default.0.task_id) and
+        # cannot be stripped by the generic remove_adapter_name logic below.  We
+        # skip the transformation entirely so that the round-trip with
+        # _insert_adapter_name_into_state_dict (also skipped for CLARE) is consistent.
+        return to_return
+
     pattern = re.compile(re.escape(f".{adapter_name}") + r"$")
 
     def remove_adapter_name(key):
@@ -487,6 +497,11 @@ def set_peft_model_state_dict(
     if config.is_prompt_learning or config.peft_type == PeftType.ADAPTION_PROMPT:
         peft_model_state_dict = state_dict
     elif config.peft_type == PeftType.XLORA:
+        peft_model_state_dict = state_dict
+    elif config.peft_type == PeftType.CLARE:
+        # CLARE uses nn.ModuleDict({adapter_name: nn.ModuleList([...])}) so the
+        # adapter name is already part of the saved keys (get_peft_model_state_dict
+        # also skips remove_adapter_name for CLARE).  Pass through as-is.
         peft_model_state_dict = state_dict
     elif config.peft_type in PEFT_TYPE_TO_PREFIX_MAPPING:
         peft_model_state_dict = {}
