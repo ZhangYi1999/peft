@@ -353,7 +353,7 @@ class CLARELayer(nn.Module, BaseTunerLayer):
                         # Convert output to batch-first for collection
                         if not self.module_config.batch_first and batch_output.ndim == 3:
                             batch_output = batch_output.transpose(0, 1)
-                        adapter_result[sample_indices] = batch_output
+                        adapter_result[sample_indices] = batch_output.to(adapter_result.dtype)
                     else:
                         # Single-arg mode (existing behavior)
                         batch_input = adapter_input[sample_indices]
@@ -363,11 +363,11 @@ class CLARELayer(nn.Module, BaseTunerLayer):
                         else:
                             # 2D input (K, D) or 3D batch_first (K, T, D): pass directly
                             batch_output = self.base_layer(batch_input, **kwargs)
-                        adapter_result[sample_indices] = batch_output
+                        adapter_result[sample_indices] = batch_output.to(adapter_result.dtype)
                 else:
                     batch_input = adapter_input[sample_indices]
                     batch_output = self.clare_func_adapters[self.adapter_name][adapter_id](batch_input)
-                    adapter_result[sample_indices] = batch_output
+                    adapter_result[sample_indices] = batch_output.to(adapter_result.dtype)
 
             if not self.module_config.batch_first and adapter_result.ndim == 3:
                 adapter_result = einops.rearrange(adapter_result, "b t d ... -> t b d ... ")
