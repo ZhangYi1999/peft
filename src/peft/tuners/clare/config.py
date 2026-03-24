@@ -81,6 +81,14 @@ class CLAREModuleConfig:
             Whether to add a zero-initialized conv layer
         func_adapter_cfg (`Optional[FuncAdapterConfig]`):
             Configuration for the functional adapter
+        target_submodules (`Optional[List[str]]`):
+            When wrapping a composite module with LoRA, only apply LoRA to sub-modules
+            whose name starts with one of these prefixes. If None, all Linear/MHA sub-modules
+            are wrapped (existing behavior).
+        routing_input_arg_index (`Optional[int]`):
+            When set, CLARELayer extracts args[index] from forward() positional arguments
+            and applies F.silu() as discriminator routing input. Used for compact mode where
+            the wrapped module takes multiple positional args (e.g., _DiTDecoder(x, t, cond)).
     """
     pattern: str
     feature_dim: int
@@ -90,6 +98,8 @@ class CLAREModuleConfig:
     use_trainable_copy: bool = False
     add_zero_init_conv_layer: bool = False
     func_adapter_cfg: Optional[FuncAdapterConfig] = None
+    target_submodules: Optional[List[str]] = None
+    routing_input_arg_index: Optional[int] = None
 
 @dataclass
 class CLAREConfig(PeftConfig):

@@ -5,6 +5,7 @@ import copy
 from typing import Any, Dict, List, Tuple, Optional
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.func import vmap, functional_call, stack_module_state
 import einops
 from .config import CLAREConfig, FuncAdapterConfig, CLAREModuleConfig
@@ -131,7 +132,11 @@ class CLARELayer(nn.Module, BaseTunerLayer):
             lora_func_adapter_template = LoRAFuncAdapter(self.module_config.func_adapter_cfg)
             
             for name, module in self.base_layer.named_modules():
-                if not submodule_name_match(name, self.lora_module_name_list): 
+                if not submodule_name_match(name, self.lora_module_name_list):
+                    # filter by target_submodules if set
+                    if self.module_config.target_submodules is not None:
+                        if not any(name.startswith(p) or name == p for p in self.module_config.target_submodules):
+                            continue
                     # only conside nn.Linear
                     if isinstance(module, nn.Linear):
                         # Replace the original base layer with lora compatiable layer
@@ -192,6 +197,7 @@ class CLARELayer(nn.Module, BaseTunerLayer):
         self._previous_forwarded_adapter_id:int = -1
         self._stack_discriminator_once_in_eval: bool = True
         self._stacked_discriminator = {}
+        self._routing_input: Optional[torch.Tensor] = None
 
     def _create_adapter(self):
         if self.module_config.use_trainable_copy:
@@ -235,7 +241,35 @@ class CLARELayer(nn.Module, BaseTunerLayer):
             info_dicts.append(info_dict)
         return torch.stack(losses, dim=0), info_dicts
 
-    def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
+    def _get_disc_input(self, args):
+        """Get discriminator routing input from _routing_input, routing_input_arg_index, or first arg."""
+        if self._routing_input is not None:
+            return self._routing_input
+        elif self.module_config.routing_input_arg_index is not None:
+            return F.silu(args[self.module_config.routing_input_arg_index])
+        else:
+            return args[0]
+
+    def _slice_args_by_batch(self, args, indices):
+        """Slice all positional args by batch indices.
+
+        First arg uses batch_first flag (may have batch at dim 1 for (T, B, D) layout).
+        Remaining args assume batch at dim 0.
+        """
+        sliced = []
+        for i, arg in enumerate(args):
+            if not isinstance(arg, torch.Tensor):
+                sliced.append(arg)
+                continue
+            if i == 0 and not self.module_config.batch_first and arg.ndim == 3:
+                sliced.append(arg[:, indices])  # (T, B, D) -> slice dim 1
+            else:
+                sliced.append(arg[indices])     # (B, ...) -> slice dim 0
+        return tuple(sliced)
+
+    def forward(self, *args, **kwargs) -> torch.Tensor:
+        x = args[0]
+
         if self.training:
             # reset the flag
             if not self._stack_discriminator_once_in_eval:
@@ -248,10 +282,11 @@ class CLARELayer(nn.Module, BaseTunerLayer):
 
             # forward specific discriminator
             if self._train_discriminator:
-                _, info_dict = self.clare_discriminators[self.adapter_name][self._forwarded_discriminator_id](x)
+                disc_input = self._get_disc_input(args)
+                _, info_dict = self.clare_discriminators[self.adapter_name][self._forwarded_discriminator_id](disc_input)
 
                 if self._forwarded_discriminator_id == -1:
-                    discriminator_id = len(self.clare_discriminators[self.adapter_name]) - 1  
+                    discriminator_id = len(self.clare_discriminators[self.adapter_name]) - 1
                 else:
                     discriminator_id = self._forwarded_discriminator_id
                 self._info_dicts[f"discriminator_{discriminator_id}"] = info_dict
@@ -268,14 +303,15 @@ class CLARELayer(nn.Module, BaseTunerLayer):
             # forward specific adapter
             if self.use_lora:
                 self._activate_lora_adapter(self._forwarded_adapter_id)
-                result = self.base_layer(x, **kwargs)
+                result = self.base_layer(*args, **kwargs)
             else:
                 adapter_result = self.clare_func_adapters[self.adapter_name][self._forwarded_adapter_id](x)
-                base_result = self.base_layer(x, **kwargs)
+                base_result = self.base_layer(*args, **kwargs)
                 result = base_result + adapter_result
         else:
 
-            losses, info_dicts = self._forward_discriminators(x)
+            disc_input = self._get_disc_input(args)
+            losses, info_dicts = self._forward_discriminators(disc_input)
 
             for indice, info_dict in enumerate(info_dicts):
                 self._info_dicts[f"discriminator_{indice}"] = info_dict
@@ -308,31 +344,41 @@ class CLARELayer(nn.Module, BaseTunerLayer):
                 adapter_groups[adapter_id].append(idx)
 
             for adapter_id, sample_indices in adapter_groups.items():
-                # batch_input is (K, ...) in batch-first layout (adapter_input was normalized above)
-                batch_input = adapter_input[sample_indices]
-
                 if self.use_lora:
                     self._activate_lora_adapter(adapter_id)
-                    if adapter_input.ndim == 3 and not self.module_config.batch_first:
-                        # base_layer expects (T, K, D); adapter_input was rearranged to (B, T, D) earlier
-                        batch_output = self.base_layer(batch_input.transpose(0, 1), **kwargs).transpose(0, 1)
+                    if len(args) > 1:
+                        # Multi-arg mode (compact): slice all args by batch
+                        sliced_args = self._slice_args_by_batch(args, sample_indices)
+                        batch_output = self.base_layer(*sliced_args, **kwargs)
+                        # Convert output to batch-first for collection
+                        if not self.module_config.batch_first and batch_output.ndim == 3:
+                            batch_output = batch_output.transpose(0, 1)
+                        adapter_result[sample_indices] = batch_output
                     else:
-                        # 2D input (K, D) or 3D batch_first (K, T, D): pass directly
-                        batch_output = self.base_layer(batch_input, **kwargs)
-                    adapter_result[sample_indices] = batch_output
+                        # Single-arg mode (existing behavior)
+                        batch_input = adapter_input[sample_indices]
+                        if adapter_input.ndim == 3 and not self.module_config.batch_first:
+                            # base_layer expects (T, K, D); adapter_input was rearranged to (B, T, D) earlier
+                            batch_output = self.base_layer(batch_input.transpose(0, 1), **kwargs).transpose(0, 1)
+                        else:
+                            # 2D input (K, D) or 3D batch_first (K, T, D): pass directly
+                            batch_output = self.base_layer(batch_input, **kwargs)
+                        adapter_result[sample_indices] = batch_output
                 else:
+                    batch_input = adapter_input[sample_indices]
                     batch_output = self.clare_func_adapters[self.adapter_name][adapter_id](batch_input)
                     adapter_result[sample_indices] = batch_output
 
             if not self.module_config.batch_first and adapter_result.ndim == 3:
                 adapter_result = einops.rearrange(adapter_result, "b t d ... -> t b d ... ")
-        
+
             if self.use_lora:
                 result = adapter_result
             else:
-                base_result = self.base_layer(x, **kwargs)
+                base_result = self.base_layer(*args, **kwargs)
                 result = base_result + adapter_result
 
+        self._routing_input = None
         return result
 
     def _activate_lora_adapter(self, _forwarded_adapter_id: int):
