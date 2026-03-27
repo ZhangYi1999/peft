@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import copy
+import time
 from typing import Any, Dict, List, Tuple, Optional
 import torch
 import torch.nn as nn
@@ -190,6 +191,7 @@ class CLARELayer(nn.Module, BaseTunerLayer):
             nn.ModuleDict({self.adapter_name:new_discriminators_list})
 
         self._info_dicts: dict = {}
+        self._profile_inference: bool = False
         self._active_task: int = -1
         self._forwarded_adapter_id: int = -1
         self._forwarded_discriminator_id: int = -1
@@ -212,10 +214,36 @@ class CLARELayer(nn.Module, BaseTunerLayer):
             p.requires_grad = True
         return adapter
     
+    def _load_to_device(self, module: nn.Module) -> nn.Module:
+        """Move module to base layer device/dtype and record its loaded VRAM cost once."""
+        is_cuda = self._base_layer_device.type == "cuda"
+        if is_cuda:
+            before = torch.cuda.memory_allocated(self._base_layer_device)
+        module.to(device=self._base_layer_device, dtype=self._base_layer_dtype)
+        if is_cuda:
+            module._loaded_vram_mb = (
+                torch.cuda.memory_allocated(self._base_layer_device) - before
+            ) / (1024 ** 2)
+        else:
+            module._loaded_vram_mb = 0.0
+        return module
+
+    def _profile_call(self, fn):
+        """Run fn() and return (result, elapsed_ms). Uses CUDA synchronization when available."""
+        is_cuda = self._base_layer_device.type == "cuda"
+        if is_cuda:
+            torch.cuda.synchronize(self._base_layer_device)
+        t0 = time.perf_counter()
+        result = fn()
+        if is_cuda:
+            torch.cuda.synchronize(self._base_layer_device)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        return result, elapsed_ms
+
     def _create_discriminator(self):
         disc_cls = get_discriminaor_class(self.module_config.discriminator_cfg.type)
         new_dis = disc_cls(self.module_config.discriminator_cfg, self.module_config.feature_dim)
-        new_dis.to(device=self._base_layer_device, dtype=self._base_layer_dtype)
+        self._load_to_device(new_dis)
         return new_dis
 
     def _forward_discriminators(self, x: torch.Tensor):
@@ -225,18 +253,32 @@ class CLARELayer(nn.Module, BaseTunerLayer):
         if self._stack_discriminator_once_in_eval:
             batched = create_batched_discriminator(discriminators)
             if batched is not None:
-                batched.to(self._base_layer_device, dtype=self._base_layer_dtype)
+                self._load_to_device(batched)
                 self._stacked_discriminator[self.adapter_name] = batched
             self._stack_discriminator_once_in_eval = False
 
         if self.adapter_name in self._stacked_discriminator:
+            if self._profile_inference:
+                (losses, info_dicts), elapsed_ms = self._profile_call(
+                    lambda: self._stacked_discriminator[self.adapter_name](x)
+                )
+                per_ms = elapsed_ms / max(len(info_dicts), 1)
+                for i, info_dict in enumerate(info_dicts):
+                    info_dict["time_ms"] = per_ms
+                    info_dict["loaded_vram_mb"] = getattr(discriminators[i], "_loaded_vram_mb", None)
+                return losses, info_dicts
             return self._stacked_discriminator[self.adapter_name](x)  # (N, B), list[dict]
 
         # Sequential fallback (VAE, RND, mixed types, or LoRA AutoEncoder)
         losses = []
         info_dicts = []
         for discriminator in discriminators:
-            loss, info_dict = discriminator(x)
+            if self._profile_inference:
+                (loss, info_dict), elapsed_ms = self._profile_call(lambda: discriminator(x))
+                info_dict["time_ms"] = elapsed_ms
+                info_dict["loaded_vram_mb"] = getattr(discriminator, "_loaded_vram_mb", None)
+            else:
+                loss, info_dict = discriminator(x)
             losses.append(loss)
             info_dicts.append(info_dict)
         return torch.stack(losses, dim=0), info_dicts
@@ -343,13 +385,21 @@ class CLARELayer(nn.Module, BaseTunerLayer):
                     adapter_groups[adapter_id] = []
                 adapter_groups[adapter_id].append(idx)
 
+            if self._profile_inference:
+                adapter_timing: dict = {}
+
             for adapter_id, sample_indices in adapter_groups.items():
                 if self.use_lora:
                     self._activate_lora_adapter(adapter_id)
                     if len(args) > 1:
                         # Multi-arg mode (compact): slice all args by batch
                         sliced_args = self._slice_args_by_batch(args, sample_indices)
-                        batch_output = self.base_layer(*sliced_args, **kwargs)
+                        if self._profile_inference:
+                            batch_output, elapsed_ms = self._profile_call(
+                                lambda: self.base_layer(*sliced_args, **kwargs)
+                            )
+                        else:
+                            batch_output = self.base_layer(*sliced_args, **kwargs)
                         # Convert output to batch-first for collection
                         if not self.module_config.batch_first and batch_output.ndim == 3:
                             batch_output = batch_output.transpose(0, 1)
@@ -359,15 +409,40 @@ class CLARELayer(nn.Module, BaseTunerLayer):
                         batch_input = adapter_input[sample_indices]
                         if adapter_input.ndim == 3 and not self.module_config.batch_first:
                             # base_layer expects (T, K, D); adapter_input was rearranged to (B, T, D) earlier
-                            batch_output = self.base_layer(batch_input.transpose(0, 1), **kwargs).transpose(0, 1)
+                            if self._profile_inference:
+                                batch_output, elapsed_ms = self._profile_call(
+                                    lambda: self.base_layer(batch_input.transpose(0, 1), **kwargs).transpose(0, 1)
+                                )
+                            else:
+                                batch_output = self.base_layer(batch_input.transpose(0, 1), **kwargs).transpose(0, 1)
                         else:
                             # 2D input (K, D) or 3D batch_first (K, T, D): pass directly
-                            batch_output = self.base_layer(batch_input, **kwargs)
+                            if self._profile_inference:
+                                batch_output, elapsed_ms = self._profile_call(
+                                    lambda: self.base_layer(batch_input, **kwargs)
+                                )
+                            else:
+                                batch_output = self.base_layer(batch_input, **kwargs)
                         adapter_result[sample_indices] = batch_output.to(adapter_result.dtype)
                 else:
                     batch_input = adapter_input[sample_indices]
-                    batch_output = self.clare_func_adapters[self.adapter_name][adapter_id](batch_input)
+                    if self._profile_inference:
+                        batch_output, elapsed_ms = self._profile_call(
+                            lambda: self.clare_func_adapters[self.adapter_name][adapter_id](batch_input)
+                        )
+                    else:
+                        batch_output = self.clare_func_adapters[self.adapter_name][adapter_id](batch_input)
                     adapter_result[sample_indices] = batch_output.to(adapter_result.dtype)
+
+                if self._profile_inference:
+                    adapter_obj = self.clare_func_adapters[self.adapter_name][adapter_id]
+                    adapter_timing[adapter_id] = {
+                        "time_ms": elapsed_ms,
+                        "loaded_vram_mb": getattr(adapter_obj, "_loaded_vram_mb", None),
+                    }
+
+            if self._profile_inference:
+                self._info_dicts["adapter_timing"] = adapter_timing
 
             if not self.module_config.batch_first and adapter_result.ndim == 3:
                 adapter_result = einops.rearrange(adapter_result, "b t d ... -> t b d ... ")
@@ -420,7 +495,7 @@ class CLARELayer(nn.Module, BaseTunerLayer):
             new_adapter = self._create_adapter()
             new_adapter.task_id = torch.tensor(new_task_id, dtype=torch.int64)
         
-        new_adapter.to(device=self._base_layer_device, dtype=self._base_layer_dtype)
+        self._load_to_device(new_adapter)
         self.clare_func_adapters[self.adapter_name].append(new_adapter)
         self.num_adapters += 1
         adapter_parameter = list(new_adapter.parameters())
