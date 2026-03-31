@@ -174,13 +174,15 @@ class CLARELayer(nn.Module, BaseTunerLayer):
             lora_func_adapter_template.to(dtype=self._base_layer_dtype, device=self._base_layer_device)
 
             for _ in range(num_adapters):
-                new_func_adapters_list.append(copy.deepcopy(lora_func_adapter_template))
+                adapter_copy = copy.deepcopy(lora_func_adapter_template)
+                self._load_to_device(adapter_copy)
+                new_func_adapters_list.append(adapter_copy)
 
             del lora_func_adapter_template
-                    
+
             self.clare_func_adapters = nn.ModuleDict({self.adapter_name:new_func_adapters_list})
         else:
-            new_func_adapters_list = nn.ModuleList([self._create_adapter() for _ in range(num_adapters)])
+            new_func_adapters_list = nn.ModuleList([self._load_to_device(self._create_adapter()) for _ in range(num_adapters)])
             self.clare_func_adapters: nn.ModuleDict[str, nn.ModuleList[FuncAdapter]] = \
             nn.ModuleDict({self.adapter_name:new_func_adapters_list})
 
